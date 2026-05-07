@@ -1,0 +1,2847 @@
+====== AMI BY RUPEEZY — FULL SOURCE CODE ======
+
+============================================================
+FILE: artifacts/ami/src/App.tsx
+============================================================
+import { Switch, Route, Router as WouterRouter } from "wouter";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Toaster } from "@/components/ui/toaster";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import NotFound from "@/pages/not-found";
+import Dashboard from "@/pages/Dashboard";
+import Analytics from "@/pages/Analytics";
+import Chat from "@/pages/Chat";
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: 1,
+      staleTime: 30000,
+    },
+  },
+});
+
+function Router() {
+  return (
+    <Switch>
+      <Route path="/" component={Chat} />
+      <Route path="/dashboard" component={Dashboard} />
+      <Route path="/analytics" component={Analytics} />
+      <Route component={NotFound} />
+    </Switch>
+  );
+}
+
+function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
+          <Router />
+        </WouterRouter>
+        <Toaster />
+      </TooltipProvider>
+    </QueryClientProvider>
+  );
+}
+
+export default App;
+
+
+============================================================
+FILE: artifacts/ami/src/pages/Chat.tsx
+============================================================
+import { useState, useRef, useEffect, useCallback } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  useListOpenaiConversations,
+  getListOpenaiConversationsQueryKey,
+  useCreateOpenaiConversation,
+  useListOpenaiMessages,
+  getListOpenaiMessagesQueryKey,
+  useCreateLead,
+  useListLeads,
+  useUpdateLead,
+  getListLeadsQueryKey,
+} from "@workspace/api-client-react";
+import { Link } from "wouter";
+import { Send, Loader2, Bot, User, Sparkles, LayoutDashboard } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { cn } from "@/lib/utils";
+
+type Language = "en" | "hi" | "hinglish" | "mr";
+
+const LANGUAGES: { code: Language; label: string }[] = [
+  { code: "en", label: "EN" },
+  { code: "hi", label: "हिं" },
+  { code: "hinglish", label: "HG" },
+  { code: "mr", label: "मर" },
+];
+
+const QUICK_PROMPTS = [
+  "Explain the partner program",
+  "Earnings & brokerage",
+  "Already with another broker?",
+  "Is Rupeezy trustworthy?",
+];
+
+interface ChatMessage {
+  id: number;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string | Date;
+}
+
+export default function Chat() {
+  const queryClient = useQueryClient();
+  const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
+  const [activeLeadId, setActiveLeadId] = useState<number | null>(null);
+  const [language, setLanguage] = useState<Language>("en");
+  const [inputText, setInputText] = useState("");
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingMessage, setStreamingMessage] = useState("");
+  const [localMessages, setLocalMessages] = useState<ChatMessage[]>([]);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const hasInitialized = useRef(false);
+  const creatingLeadForConv = useRef<number | null>(null);
+
+  const { data: conversations, isLoading: conversationsLoading } = useListOpenaiConversations();
+  const { data: fetchedMessages } = useListOpenaiMessages(activeConversationId!, {
+    query: {
+      enabled: !!activeConversationId,
+      queryKey: getListOpenaiMessagesQueryKey(activeConversationId!),
+    },
+  });
+  const { data: allLeads } = useListLeads();
+
+  const createConversation = useCreateOpenaiConversation();
+  const createLead = useCreateLead();
+  const updateLead = useUpdateLead();
+
+  useEffect(() => {
+    if (!activeConversationId || !allLeads) return;
+    const linked = allLeads.find((l) => l.conversationId === activeConversationId);
+    if (linked) {
+      setActiveLeadId(linked.id);
+    } else if (creatingLeadForConv.current !== activeConversationId) {
+      creatingLeadForConv.current = activeConversationId;
+      createLead.mutate(
+        { data: { name: "New Lead", language } },
+        {
+          onSuccess: (newLead) => {
+            setActiveLeadId(newLead.id);
+            updateLead.mutate({ id: newLead.id, data: { conversationId: activeConversationId } });
+            queryClient.invalidateQueries({ queryKey: getListLeadsQueryKey() });
+          },
+        }
+      );
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeConversationId, allLeads]);
+
+  useEffect(() => {
+    if (fetchedMessages) {
+      setLocalMessages(
+        fetchedMessages.map((m) => ({
+          id: m.id,
+          role: m.role as "user" | "assistant",
+          content: m.content,
+          createdAt: m.createdAt,
+        }))
+      );
+    }
+  }, [fetchedMessages]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [localMessages, streamingMessage]);
+
+  useEffect(() => {
+    if (conversationsLoading || hasInitialized.current) return;
+    hasInitialized.current = true;
+
+    if (conversations && conversations.length > 0) {
+      setActiveConversationId(conversations[0].id);
+    } else {
+      createConversation.mutate(
+        { data: { title: "New Conversation" } },
+        {
+          onSuccess: (conv) => {
+            setActiveConversationId(conv.id);
+            setLocalMessages([]);
+            queryClient.invalidateQueries({ queryKey: getListOpenaiConversationsQueryKey() });
+          },
+        }
+      );
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationsLoading, conversations]);
+
+  const sendMessage = useCallback(
+    async (text: string) => {
+      if (!text.trim() || !activeConversationId || isStreaming) return;
+
+      const userMsg: ChatMessage = {
+        id: Date.now(),
+        role: "user",
+        content: text,
+        createdAt: new Date(),
+      };
+      setLocalMessages((prev) => [...prev, userMsg]);
+      setInputText("");
+      setIsStreaming(true);
+      setStreamingMessage("");
+
+      try {
+        const response = await fetch(`/api/openai/conversations/${activeConversationId}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: text, language }),
+        });
+
+        if (!response.body) return;
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let fullResponse = "";
+        let pendingLeadAnalysis: {
+          status?: string;
+          trustScore?: number;
+          interestLevel?: number;
+          emotionalEngagement?: number;
+          objectionsRaised?: string;
+          recommendation?: string;
+        } | null = null;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop()!;
+          for (const line of lines) {
+            if (line.startsWith("data: ")) {
+              try {
+                const data = JSON.parse(line.slice(6));
+                if (data.content) {
+                  fullResponse += data.content;
+                  setStreamingMessage(fullResponse);
+                }
+                if (data.leadAnalysis) {
+                  pendingLeadAnalysis = data.leadAnalysis;
+                }
+                if (data.done) {
+                  setLocalMessages((prev) => [
+                    ...prev,
+                    { id: Date.now() + 1, role: "assistant", content: fullResponse, createdAt: new Date() },
+                  ]);
+                  setStreamingMessage("");
+                  queryClient.invalidateQueries({ queryKey: getListOpenaiMessagesQueryKey(activeConversationId) });
+
+                  if (activeLeadId && pendingLeadAnalysis) {
+                    const analysis = pendingLeadAnalysis;
+                    updateLead.mutate({
+                      id: activeLeadId,
+                      data: {
+                        status: analysis.status ?? "cold",
+                        trustScore: analysis.trustScore ?? 0,
+                        interestLevel: analysis.interestLevel ?? 0,
+                        emotionalEngagement: analysis.emotionalEngagement ?? 0,
+                        objectionsRaised: analysis.objectionsRaised ?? null,
+                        recommendation: analysis.recommendation ?? null,
+                        language,
+                      },
+                    });
+                  }
+                }
+              } catch {
+                // ignore incomplete chunks
+              }
+            }
+          }
+        }
+      } catch {
+        setLocalMessages((prev) => [
+          ...prev,
+          { id: Date.now() + 2, role: "assistant", content: "I apologize — something went wrong. Please try again.", createdAt: new Date() },
+        ]);
+      } finally {
+        setIsStreaming(false);
+        setStreamingMessage("");
+      }
+    },
+    [activeConversationId, activeLeadId, isStreaming, language, queryClient, updateLead]
+  );
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage(inputText);
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-screen bg-background" data-testid="chat-page">
+      {/* Header */}
+      <div className="px-6 py-4 border-b border-border bg-card/60 backdrop-blur-sm flex items-center justify-between flex-shrink-0">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-full bg-gradient-to-br from-primary to-rose-300 flex items-center justify-center shadow-md">
+            <Bot className="w-5 h-5 text-white" />
+          </div>
+          <div>
+            <p className="font-semibold text-sm text-foreground leading-none">Ami</p>
+            <p className="text-xs text-muted-foreground mt-0.5">Your AI growth partner — Rupeezy AP Program</p>
+          </div>
+        </div>
+
+        {/* Language Switcher */}
+        <div className="flex items-center gap-1.5 bg-muted/60 rounded-full p-1" data-testid="language-switcher">
+          {LANGUAGES.map(({ code, label }) => (
+            <button
+              key={code}
+              onClick={() => setLanguage(code)}
+              className={cn(
+                "px-3 py-1 rounded-full text-xs font-medium transition-all",
+                language === code
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+              data-testid={`button-language-${code}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Messages */}
+      <ScrollArea className="flex-1 px-4 py-6 md:px-10">
+        <div className="max-w-2xl mx-auto space-y-5">
+          {localMessages.length === 0 && !isStreaming && (
+            <div className="flex flex-col items-center justify-center py-20 text-center">
+              <div className="w-16 h-16 rounded-full bg-gradient-to-br from-primary/20 to-rose-200/40 flex items-center justify-center mb-5">
+                <Sparkles className="w-8 h-8 text-primary" />
+              </div>
+              <h2 className="text-xl font-semibold text-foreground mb-2">Welcome to Rupeezy</h2>
+              <p className="text-sm text-muted-foreground max-w-sm leading-relaxed">
+                I am Ami, your guide to the Rupeezy Authorized Person program. Ask me anything about partnering with us.
+              </p>
+            </div>
+          )}
+
+          {localMessages.map((msg) => (
+            <div
+              key={msg.id}
+              className={cn("flex gap-3", msg.role === "user" ? "flex-row-reverse" : "flex-row")}
+              data-testid={`message-${msg.role}`}
+            >
+              <div
+                className={cn(
+                  "w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center mt-0.5",
+                  msg.role === "assistant"
+                    ? "bg-gradient-to-br from-primary to-rose-300 shadow-sm"
+                    : "bg-muted border border-border"
+                )}
+              >
+                {msg.role === "assistant" ? (
+                  <Bot className="w-4 h-4 text-white" />
+                ) : (
+                  <User className="w-3.5 h-3.5 text-muted-foreground" />
+                )}
+              </div>
+              <div
+                className={cn(
+                  "max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm",
+                  msg.role === "assistant"
+                    ? "bg-card border border-card-border text-foreground rounded-tl-sm"
+                    : "bg-primary text-primary-foreground rounded-tr-sm"
+                )}
+              >
+                {msg.content}
+              </div>
+            </div>
+          ))}
+
+          {isStreaming && (
+            <div className="flex gap-3">
+              <div className="w-8 h-8 rounded-full bg-gradient-to-br from-primary to-rose-300 flex-shrink-0 flex items-center justify-center mt-0.5 shadow-sm">
+                <Bot className="w-4 h-4 text-white" />
+              </div>
+              <div className="max-w-[80%] rounded-2xl rounded-tl-sm px-4 py-3 text-sm leading-relaxed bg-card border border-card-border text-foreground shadow-sm">
+                {streamingMessage || (
+                  <span className="flex items-center gap-1.5 py-1">
+                    <span className="w-1.5 h-1.5 bg-primary rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
+                    <span className="w-1.5 h-1.5 bg-primary rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
+                    <span className="w-1.5 h-1.5 bg-primary rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+      </ScrollArea>
+
+      {/* Quick Prompts */}
+      <div className="px-4 pb-3 md:px-10">
+        <div className="max-w-2xl mx-auto flex gap-2 flex-wrap">
+          {QUICK_PROMPTS.map((prompt) => (
+            <button
+              key={prompt}
+              onClick={() => sendMessage(prompt)}
+              disabled={isStreaming}
+              className="text-xs px-3 py-1.5 rounded-full border border-border bg-card text-muted-foreground hover:text-foreground hover:border-primary/40 hover:bg-primary/5 transition-all disabled:opacity-40"
+              data-testid={`quick-prompt-${prompt.slice(0, 10)}`}
+            >
+              {prompt}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Input */}
+      <div className="px-4 pb-6 md:px-10">
+        <div className="max-w-2xl mx-auto flex gap-2 items-end bg-card border border-border rounded-2xl shadow-sm p-3 mb-2">
+          <textarea
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder="Ask about the Rupeezy partner program..."
+            className="flex-1 resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground outline-none min-h-[36px] max-h-[120px] leading-relaxed"
+            rows={1}
+            data-testid="input-message"
+            disabled={isStreaming || !activeConversationId}
+          />
+          <Button
+            size="icon"
+            className="flex-shrink-0 w-8 h-8 rounded-xl"
+            onClick={() => sendMessage(inputText)}
+            disabled={isStreaming || !inputText.trim() || !activeConversationId}
+            data-testid="button-send"
+          >
+            {isStreaming ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+          </Button>
+        </div>
+        <div className="max-w-2xl mx-auto text-center pt-1 pb-2">
+          <Link
+            href="/dashboard"
+            className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
+          >
+            <LayoutDashboard className="w-3 h-3" />
+            Team Dashboard
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+============================================================
+FILE: artifacts/ami/src/pages/Dashboard.tsx
+============================================================
+import { useState, useRef, useEffect, useCallback } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Link } from "wouter";
+import {
+  useListOpenaiConversations,
+  getListOpenaiConversationsQueryKey,
+  useCreateOpenaiConversation,
+  useDeleteOpenaiConversation,
+  useListOpenaiMessages,
+  getListOpenaiMessagesQueryKey,
+  useListLeads,
+  useCreateLead,
+  useGetLead,
+  getGetLeadQueryKey,
+  useUpdateLead,
+  getListLeadsQueryKey,
+} from "@workspace/api-client-react";
+import { MessageSquare, BarChart2, Languages, Settings, Plus, Trash2, Send, Loader2, Bot, User, Sparkles, ExternalLink } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Badge } from "@/components/ui/badge";
+import { cn } from "@/lib/utils";
+
+type Language = "en" | "hi" | "hinglish" | "mr";
+
+const LANGUAGES: { code: Language; label: string }[] = [
+  { code: "en", label: "EN" },
+  { code: "hi", label: "हिं" },
+  { code: "hinglish", label: "HG" },
+  { code: "mr", label: "मर" },
+];
+
+const QUICK_PROMPTS = [
+  "Explain the partner program",
+  "Earnings & brokerage",
+  "Already with another broker?",
+  "Is Rupeezy trustworthy?",
+];
+
+interface ChatMessage {
+  id: number;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string | Date;
+}
+
+function getStatusColor(status: string) {
+  if (status === "hot") return "bg-rose-100 text-rose-700 border-rose-200";
+  if (status === "warm") return "bg-amber-100 text-amber-700 border-amber-200";
+  return "bg-sky-100 text-sky-700 border-sky-200";
+}
+
+function getScoreColor(score: number) {
+  if (score >= 70) return "bg-rose-400";
+  if (score >= 40) return "bg-amber-400";
+  return "bg-sky-400";
+}
+
+export default function Dashboard() {
+  const queryClient = useQueryClient();
+  const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
+  const [activeLeadId, setActiveLeadId] = useState<number | null>(null);
+  const [language, setLanguage] = useState<Language>("en");
+  const [inputText, setInputText] = useState("");
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingMessage, setStreamingMessage] = useState("");
+  const [localMessages, setLocalMessages] = useState<ChatMessage[]>([]);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const hasInitialized = useRef(false);
+
+  const { data: conversations, isLoading: conversationsLoading } = useListOpenaiConversations();
+  const { data: fetchedMessages } = useListOpenaiMessages(activeConversationId!, {
+    query: {
+      enabled: !!activeConversationId,
+      queryKey: getListOpenaiMessagesQueryKey(activeConversationId!),
+    },
+  });
+  const { data: allLeads } = useListLeads();
+  const { data: lead } = useGetLead(activeLeadId!, {
+    query: {
+      enabled: !!activeLeadId,
+      queryKey: getGetLeadQueryKey(activeLeadId!),
+    },
+  });
+
+  const createConversation = useCreateOpenaiConversation();
+  const deleteConversation = useDeleteOpenaiConversation();
+  const createLead = useCreateLead();
+  const updateLead = useUpdateLead();
+
+  // When active conversation changes, look up its linked lead — create one if missing
+  const creatingLeadForConv = useRef<number | null>(null);
+  useEffect(() => {
+    if (!activeConversationId || !allLeads) return;
+    const linked = allLeads.find((l) => l.conversationId === activeConversationId);
+    if (linked) {
+      setActiveLeadId(linked.id);
+    } else if (creatingLeadForConv.current !== activeConversationId) {
+      creatingLeadForConv.current = activeConversationId;
+      createLead.mutate(
+        { data: { name: "New Lead", language } },
+        {
+          onSuccess: (newLead) => {
+            setActiveLeadId(newLead.id);
+            updateLead.mutate({ id: newLead.id, data: { conversationId: activeConversationId } });
+            queryClient.invalidateQueries({ queryKey: getListLeadsQueryKey() });
+          },
+        }
+      );
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeConversationId, allLeads]);
+
+  useEffect(() => {
+    if (fetchedMessages) {
+      setLocalMessages(
+        fetchedMessages.map((m) => ({
+          id: m.id,
+          role: m.role as "user" | "assistant",
+          content: m.content,
+          createdAt: m.createdAt,
+        }))
+      );
+    }
+  }, [fetchedMessages]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [localMessages, streamingMessage]);
+
+  // One-time init: pick existing or create new conversation
+  useEffect(() => {
+    if (conversationsLoading || hasInitialized.current) return;
+    hasInitialized.current = true;
+
+    if (conversations && conversations.length > 0) {
+      setActiveConversationId(conversations[0].id);
+    } else {
+      createConversation.mutate(
+        { data: { title: "Conversation 1" } },
+        {
+          onSuccess: (conv) => {
+            setActiveConversationId(conv.id);
+            setLocalMessages([]);
+            queryClient.invalidateQueries({ queryKey: getListOpenaiConversationsQueryKey() });
+            createLead.mutate(
+              { data: { name: "New Lead", language: "en" } },
+              {
+                onSuccess: (newLead) => {
+                  setActiveLeadId(newLead.id);
+                  updateLead.mutate({ id: newLead.id, data: { conversationId: conv.id } });
+                  queryClient.invalidateQueries({ queryKey: getListLeadsQueryKey() });
+                },
+              }
+            );
+          },
+        }
+      );
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationsLoading, conversations]);
+
+  const createNewConversation = useCallback(() => {
+    createConversation.mutate(
+      { data: { title: `Conversation ${(conversations?.length ?? 0) + 1}` } },
+      {
+        onSuccess: (conv) => {
+          setActiveConversationId(conv.id);
+          setLocalMessages([]);
+          queryClient.invalidateQueries({ queryKey: getListOpenaiConversationsQueryKey() });
+          createLead.mutate(
+            { data: { name: "New Lead", language } },
+            {
+              onSuccess: (newLead) => {
+                setActiveLeadId(newLead.id);
+                updateLead.mutate({ id: newLead.id, data: { conversationId: conv.id } });
+                queryClient.invalidateQueries({ queryKey: getListLeadsQueryKey() });
+              },
+            }
+          );
+        },
+      }
+    );
+  }, [conversations, createConversation, createLead, language, queryClient, updateLead]);
+
+  const sendMessage = useCallback(
+    async (text: string) => {
+      if (!text.trim() || !activeConversationId || isStreaming) return;
+
+      const userMsg: ChatMessage = {
+        id: Date.now(),
+        role: "user",
+        content: text,
+        createdAt: new Date(),
+      };
+      setLocalMessages((prev) => [...prev, userMsg]);
+      setInputText("");
+      setIsStreaming(true);
+      setStreamingMessage("");
+
+      try {
+        const response = await fetch(`/api/openai/conversations/${activeConversationId}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: text, language }),
+        });
+
+        if (!response.body) return;
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let fullResponse = "";
+        let pendingLeadAnalysis: {
+          status?: string;
+          trustScore?: number;
+          interestLevel?: number;
+          emotionalEngagement?: number;
+          objectionsRaised?: string;
+          recommendation?: string;
+        } | null = null;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop()!;
+          for (const line of lines) {
+            if (line.startsWith("data: ")) {
+              try {
+                const data = JSON.parse(line.slice(6));
+                if (data.content) {
+                  fullResponse += data.content;
+                  setStreamingMessage(fullResponse);
+                }
+                if (data.leadAnalysis) {
+                  pendingLeadAnalysis = data.leadAnalysis;
+                }
+                if (data.done) {
+                  const amiMsg: ChatMessage = {
+                    id: Date.now() + 1,
+                    role: "assistant",
+                    content: fullResponse,
+                    createdAt: new Date(),
+                  };
+                  setLocalMessages((prev) => [...prev, amiMsg]);
+                  setStreamingMessage("");
+                  queryClient.invalidateQueries({
+                    queryKey: getListOpenaiMessagesQueryKey(activeConversationId),
+                  });
+
+                  if (activeLeadId && pendingLeadAnalysis) {
+                    const analysis = pendingLeadAnalysis;
+                    updateLead.mutate(
+                      {
+                        id: activeLeadId,
+                        data: {
+                          status: analysis.status ?? "cold",
+                          trustScore: analysis.trustScore ?? 0,
+                          interestLevel: analysis.interestLevel ?? 0,
+                          emotionalEngagement: analysis.emotionalEngagement ?? 0,
+                          objectionsRaised: analysis.objectionsRaised ?? null,
+                          recommendation: analysis.recommendation ?? null,
+                          language,
+                        },
+                      },
+                      {
+                        onSuccess: () => {
+                          queryClient.invalidateQueries({
+                            queryKey: getGetLeadQueryKey(activeLeadId),
+                          });
+                        },
+                      }
+                    );
+                  }
+                }
+              } catch {
+                // ignore JSON parse errors on incomplete chunks
+              }
+            }
+          }
+        }
+      } catch {
+        setLocalMessages((prev) => [
+          ...prev,
+          {
+            id: Date.now() + 2,
+            role: "assistant",
+            content: "I apologize — something went wrong. Please try again.",
+            createdAt: new Date(),
+          },
+        ]);
+      } finally {
+        setIsStreaming(false);
+        setStreamingMessage("");
+      }
+    },
+    [activeConversationId, activeLeadId, isStreaming, language, lead, queryClient, updateLead]
+  );
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage(inputText);
+    }
+  };
+
+  const handleDeleteConversation = (id: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    deleteConversation.mutate(
+      { id },
+      {
+        onSuccess: () => {
+          queryClient.invalidateQueries({ queryKey: getListOpenaiConversationsQueryKey() });
+          if (activeConversationId === id) {
+            setActiveConversationId(null);
+            setLocalMessages([]);
+          }
+        },
+      }
+    );
+  };
+
+  return (
+    <div className="flex h-screen bg-background overflow-hidden" data-testid="dashboard">
+      {/* LEFT PANEL — Sidebar */}
+      <aside className="w-64 flex-shrink-0 bg-sidebar border-r border-sidebar-border flex flex-col">
+        {/* Brand */}
+        <div className="p-5 border-b border-sidebar-border">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-primary flex items-center justify-center">
+              <Sparkles className="w-4 h-4 text-white" />
+            </div>
+            <div>
+              <p className="font-semibold text-sm text-sidebar-foreground leading-none">Ami</p>
+              <p className="text-[10px] text-muted-foreground leading-none mt-0.5">by Rupeezy</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Nav Links */}
+        <nav className="p-3 space-y-1 border-b border-sidebar-border">
+          <Link
+            href="/dashboard"
+            className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium text-sidebar-foreground bg-sidebar-accent"
+            data-testid="nav-conversations"
+          >
+            <MessageSquare className="w-4 h-4" />
+            Conversations
+          </Link>
+          <Link
+            href="/analytics"
+            className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground transition-colors"
+            data-testid="nav-analytics"
+          >
+            <BarChart2 className="w-4 h-4" />
+            Analytics
+          </Link>
+          <span className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-muted-foreground cursor-pointer" data-testid="nav-languages">
+            <Languages className="w-4 h-4" />
+            Languages
+          </span>
+          <span className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-muted-foreground cursor-pointer" data-testid="nav-settings">
+            <Settings className="w-4 h-4" />
+            Settings
+          </span>
+          <Link
+            href="/"
+            className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground transition-colors"
+            data-testid="nav-partner-view"
+          >
+            <ExternalLink className="w-4 h-4" />
+            Partner View
+          </Link>
+        </nav>
+
+        {/* Conversations List */}
+        <div className="flex-1 flex flex-col min-h-0">
+          <div className="px-4 py-3 flex items-center justify-between">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Chats</p>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="w-6 h-6"
+              onClick={createNewConversation}
+              data-testid="button-new-conversation"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </Button>
+          </div>
+          <ScrollArea className="flex-1 px-2">
+            {conversations?.map((conv) => (
+              <div
+                key={conv.id}
+                className={cn(
+                  "group flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer text-sm transition-colors mb-1",
+                  activeConversationId === conv.id
+                    ? "bg-primary/10 text-primary font-medium"
+                    : "text-sidebar-foreground hover:bg-sidebar-accent"
+                )}
+                onClick={() => {
+                  setActiveConversationId(conv.id);
+                  setLocalMessages([]);
+                }}
+                data-testid={`conversation-item-${conv.id}`}
+              >
+                <MessageSquare className="w-3.5 h-3.5 flex-shrink-0" />
+                <span className="flex-1 truncate">{conv.title}</span>
+                <button
+                  onClick={(e) => handleDeleteConversation(conv.id, e)}
+                  className="opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive"
+                  data-testid={`button-delete-conversation-${conv.id}`}
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </ScrollArea>
+        </div>
+      </aside>
+
+      {/* CENTER PANEL — Chat */}
+      <main className="flex-1 flex flex-col min-w-0">
+        {/* Chat Header */}
+        <div className="px-6 py-4 border-b border-border flex items-center justify-between bg-card/50 backdrop-blur-sm">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-full bg-gradient-to-br from-primary to-rose-300 flex items-center justify-center shadow-md">
+              <Bot className="w-5 h-5 text-white" />
+            </div>
+            <div>
+              <p className="font-semibold text-sm text-foreground">Ami</p>
+              <p className="text-xs text-muted-foreground">Your AI Growth Partner</p>
+            </div>
+          </div>
+          {/* Language Switcher */}
+          <div className="flex items-center gap-1.5 bg-muted/60 rounded-full p-1" data-testid="language-switcher">
+            {LANGUAGES.map(({ code, label }) => (
+              <button
+                key={code}
+                onClick={() => setLanguage(code)}
+                className={cn(
+                  "px-3 py-1 rounded-full text-xs font-medium transition-all",
+                  language === code
+                    ? "bg-primary text-primary-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                data-testid={`button-language-${code}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Messages */}
+        <ScrollArea className="flex-1 px-6 py-4">
+          {localMessages.length === 0 && !isStreaming && (
+            <div className="flex flex-col items-center justify-center h-full text-center py-16">
+              <div className="w-16 h-16 rounded-full bg-gradient-to-br from-primary/20 to-rose-200/40 flex items-center justify-center mb-4">
+                <Sparkles className="w-8 h-8 text-primary" />
+              </div>
+              <h3 className="text-lg font-semibold text-foreground mb-2">Welcome — I am Ami</h3>
+              <p className="text-sm text-muted-foreground max-w-xs leading-relaxed">
+                Your AI growth partner for Rupeezy's Authorized Person program. Ask me anything about the partnership opportunity.
+              </p>
+            </div>
+          )}
+          <div className="space-y-4 max-w-3xl mx-auto">
+            {localMessages.map((msg) => (
+              <div
+                key={msg.id}
+                className={cn("flex gap-3", msg.role === "user" ? "flex-row-reverse" : "flex-row")}
+                data-testid={`message-${msg.role}-${msg.id}`}
+              >
+                <div
+                  className={cn(
+                    "w-7 h-7 rounded-full flex-shrink-0 flex items-center justify-center",
+                    msg.role === "assistant"
+                      ? "bg-gradient-to-br from-primary to-rose-300"
+                      : "bg-muted border border-border"
+                  )}
+                >
+                  {msg.role === "assistant" ? (
+                    <Bot className="w-4 h-4 text-white" />
+                  ) : (
+                    <User className="w-3.5 h-3.5 text-muted-foreground" />
+                  )}
+                </div>
+                <div
+                  className={cn(
+                    "max-w-[75%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed",
+                    msg.role === "assistant"
+                      ? "bg-accent text-foreground rounded-tl-sm"
+                      : "bg-primary text-primary-foreground rounded-tr-sm"
+                  )}
+                >
+                  {msg.content}
+                </div>
+              </div>
+            ))}
+            {isStreaming && (
+              <div className="flex gap-3">
+                <div className="w-7 h-7 rounded-full bg-gradient-to-br from-primary to-rose-300 flex-shrink-0 flex items-center justify-center">
+                  <Bot className="w-4 h-4 text-white" />
+                </div>
+                <div className="max-w-[75%] rounded-2xl rounded-tl-sm px-4 py-2.5 text-sm leading-relaxed bg-accent text-foreground">
+                  {streamingMessage || (
+                    <span className="flex items-center gap-1">
+                      <span className="w-1.5 h-1.5 bg-primary rounded-full animate-bounce" style={{ animationDelay: "0ms" }} />
+                      <span className="w-1.5 h-1.5 bg-primary rounded-full animate-bounce" style={{ animationDelay: "150ms" }} />
+                      <span className="w-1.5 h-1.5 bg-primary rounded-full animate-bounce" style={{ animationDelay: "300ms" }} />
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+            <div ref={messagesEndRef} />
+          </div>
+        </ScrollArea>
+
+        {/* Quick Prompts */}
+        <div className="px-6 pb-2 flex gap-2 flex-wrap max-w-3xl mx-auto w-full">
+          {QUICK_PROMPTS.map((prompt) => (
+            <button
+              key={prompt}
+              onClick={() => sendMessage(prompt)}
+              className="text-xs px-3 py-1.5 rounded-full border border-border bg-card text-muted-foreground hover:text-foreground hover:border-primary/40 hover:bg-primary/5 transition-all"
+              data-testid={`quick-prompt-${prompt.slice(0, 10)}`}
+            >
+              {prompt}
+            </button>
+          ))}
+        </div>
+
+        {/* Input Area */}
+        <div className="px-6 pb-5 pt-2">
+          <div className="max-w-3xl mx-auto flex gap-2 items-end bg-card border border-border rounded-2xl shadow-sm p-3">
+            <textarea
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask Ami anything about the Rupeezy partner program..."
+              className="flex-1 resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground outline-none min-h-[36px] max-h-[120px] leading-relaxed"
+              rows={1}
+              data-testid="input-message"
+              disabled={isStreaming || !activeConversationId}
+            />
+            <Button
+              size="icon"
+              className="flex-shrink-0 w-8 h-8 rounded-xl"
+              onClick={() => sendMessage(inputText)}
+              disabled={isStreaming || !inputText.trim() || !activeConversationId}
+              data-testid="button-send"
+            >
+              {isStreaming ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Send className="w-4 h-4" />
+              )}
+            </Button>
+          </div>
+        </div>
+      </main>
+
+      {/* RIGHT PANEL — Relationship Pulse */}
+      <aside className="w-72 flex-shrink-0 border-l border-border bg-card/50 flex flex-col overflow-y-auto">
+        <div className="p-5 border-b border-border">
+          <p className="font-semibold text-sm text-foreground">Relationship Pulse</p>
+          <p className="text-xs text-muted-foreground mt-0.5">Live lead insights</p>
+        </div>
+
+        {lead ? (
+          <div className="p-4 space-y-4">
+            {/* Lead Status */}
+            <div data-testid="lead-status">
+              <p className="text-xs text-muted-foreground mb-1.5">Lead Status</p>
+              <span
+                className={cn(
+                  "inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold border capitalize",
+                  getStatusColor(lead.status)
+                )}
+              >
+                {lead.status === "hot" ? "Hot Lead" : lead.status === "warm" ? "Warm Lead" : "Cold Lead"}
+              </span>
+            </div>
+
+            {/* Trust Meter */}
+            <div data-testid="trust-meter">
+              <div className="flex items-center justify-between mb-1.5">
+                <p className="text-xs text-muted-foreground">Trust Meter</p>
+                <p className="text-xs font-semibold text-foreground">{lead.trustScore}%</p>
+              </div>
+              <div className="h-2 bg-muted rounded-full overflow-hidden">
+                <div
+                  className={cn("h-full rounded-full transition-all duration-700", getScoreColor(lead.trustScore))}
+                  style={{ width: `${lead.trustScore}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Interest Level */}
+            <div data-testid="interest-level">
+              <div className="flex items-center justify-between mb-1.5">
+                <p className="text-xs text-muted-foreground">Interest Level</p>
+                <p className="text-xs font-semibold text-foreground">{lead.interestLevel}%</p>
+              </div>
+              <div className="h-2 bg-muted rounded-full overflow-hidden">
+                <div
+                  className={cn("h-full rounded-full transition-all duration-700", getScoreColor(lead.interestLevel))}
+                  style={{ width: `${lead.interestLevel}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Emotional Engagement */}
+            <div data-testid="emotional-engagement">
+              <div className="flex items-center justify-between mb-1.5">
+                <p className="text-xs text-muted-foreground">Emotional Engagement</p>
+                <p className="text-xs font-semibold text-foreground">{lead.emotionalEngagement}%</p>
+              </div>
+              <div className="h-2 bg-muted rounded-full overflow-hidden">
+                <div
+                  className={cn("h-full rounded-full transition-all duration-700", getScoreColor(lead.emotionalEngagement))}
+                  style={{ width: `${lead.emotionalEngagement}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="border-t border-border pt-3 space-y-2.5">
+              {/* Language */}
+              <div className="flex items-center justify-between">
+                <p className="text-xs text-muted-foreground">Preferred Language</p>
+                <Badge variant="outline" className="text-xs">
+                  {lead.language === "en" ? "English" : lead.language === "hi" ? "Hindi" : lead.language === "hinglish" ? "Hinglish" : "Marathi"}
+                </Badge>
+              </div>
+
+              {/* Objections */}
+              {lead.objectionsRaised && (
+                <div>
+                  <p className="text-xs text-muted-foreground mb-1">Objections Raised</p>
+                  <p className="text-xs text-foreground bg-muted/60 px-2.5 py-1.5 rounded-lg">{lead.objectionsRaised}</p>
+                </div>
+              )}
+
+              {/* Recommendation */}
+              {lead.recommendation && (
+                <div>
+                  <p className="text-xs text-muted-foreground mb-1">Recommendation</p>
+                  <p className="text-xs text-foreground bg-accent/60 px-2.5 py-1.5 rounded-lg">{lead.recommendation}</p>
+                </div>
+              )}
+            </div>
+
+            {/* RM Handoff Button */}
+            {(lead.status === "hot" || lead.status === "warm") && (
+              <div className="pt-2">
+                <Button
+                  className="w-full text-sm bg-gradient-to-r from-rose-500 to-primary hover:from-rose-600 hover:to-primary/90 shadow-md"
+                  data-testid="button-connect-rm"
+                >
+                  Connect to RM
+                </Button>
+                <p className="text-[10px] text-muted-foreground text-center mt-1.5">
+                  {lead.status === "hot" ? "This lead is ready for a human handoff" : "This lead is warming up — connect when ready"}
+                </p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center flex-1 p-6 text-center">
+            <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3">
+              <BarChart2 className="w-6 h-6 text-muted-foreground" />
+            </div>
+            <p className="text-sm font-medium text-foreground">No lead data yet</p>
+            <p className="text-xs text-muted-foreground mt-1">Start a conversation to see insights</p>
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+
+============================================================
+FILE: artifacts/ami/src/pages/Analytics.tsx
+============================================================
+import { Link } from "wouter";
+import {
+  useGetLeadAnalyticsSummary,
+  useListLeads,
+  useListOpenaiConversations,
+} from "@workspace/api-client-react";
+import { MessageSquare, BarChart2, Languages, Settings, Sparkles, TrendingUp, Users, Flame, Thermometer, Snowflake, ArrowLeft } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Skeleton } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
+
+function getStatusConfig(status: string) {
+  if (status === "hot") return { label: "Hot", icon: Flame, className: "bg-rose-100 text-rose-700 border-rose-200" };
+  if (status === "warm") return { label: "Warm", icon: Thermometer, className: "bg-amber-100 text-amber-700 border-amber-200" };
+  return { label: "Cold", icon: Snowflake, className: "bg-sky-100 text-sky-700 border-sky-200" };
+}
+
+const LANG_LABELS: Record<string, string> = {
+  en: "English",
+  hi: "Hindi",
+  hinglish: "Hinglish",
+  mr: "Marathi",
+};
+
+export default function Analytics() {
+  const { data: summary, isLoading: summaryLoading } = useGetLeadAnalyticsSummary();
+  const { data: leads, isLoading: leadsLoading } = useListLeads();
+  const { data: conversations } = useListOpenaiConversations();
+
+  const statCards = [
+    { label: "Total Leads", value: summary?.total ?? 0, icon: Users, color: "text-primary" },
+    { label: "Hot Leads", value: summary?.hot ?? 0, icon: Flame, color: "text-rose-500" },
+    { label: "Warm Leads", value: summary?.warm ?? 0, icon: Thermometer, color: "text-amber-500" },
+    { label: "Avg Trust Score", value: `${Math.round(summary?.avgTrustScore ?? 0)}%`, icon: TrendingUp, color: "text-primary" },
+  ];
+
+  return (
+    <div className="flex h-screen bg-background overflow-hidden" data-testid="analytics">
+      {/* Sidebar */}
+      <aside className="w-64 flex-shrink-0 bg-sidebar border-r border-sidebar-border flex flex-col">
+        <div className="p-5 border-b border-sidebar-border">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-primary flex items-center justify-center">
+              <Sparkles className="w-4 h-4 text-white" />
+            </div>
+            <div>
+              <p className="font-semibold text-sm text-sidebar-foreground leading-none">Ami</p>
+              <p className="text-[10px] text-muted-foreground leading-none mt-0.5">by Rupeezy</p>
+            </div>
+          </div>
+        </div>
+        <nav className="p-3 space-y-1">
+          <Link
+            href="/"
+            className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground transition-colors"
+            data-testid="nav-conversations"
+          >
+            <MessageSquare className="w-4 h-4" />
+            Conversations
+          </Link>
+          <Link
+            href="/analytics"
+            className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium text-sidebar-foreground bg-sidebar-accent"
+            data-testid="nav-analytics"
+          >
+            <BarChart2 className="w-4 h-4" />
+            Analytics
+          </Link>
+          <span className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-muted-foreground cursor-pointer" data-testid="nav-languages">
+            <Languages className="w-4 h-4" />
+            Languages
+          </span>
+          <span className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm text-muted-foreground cursor-pointer" data-testid="nav-settings">
+            <Settings className="w-4 h-4" />
+            Settings
+          </span>
+        </nav>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 overflow-hidden flex flex-col">
+        {/* Header */}
+        <div className="px-8 py-5 border-b border-border bg-card/50 flex items-center gap-3">
+          <Link
+            href="/"
+            className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors mr-2"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            Back
+          </Link>
+          <div>
+            <h1 className="text-lg font-semibold text-foreground">Lead Analytics</h1>
+            <p className="text-xs text-muted-foreground">Overview of all partner conversations and lead quality</p>
+          </div>
+        </div>
+
+        <ScrollArea className="flex-1">
+          <div className="p-8 space-y-8">
+            {/* Stats Cards */}
+            <div className="grid grid-cols-4 gap-4" data-testid="stats-grid">
+              {statCards.map((card) => {
+                const Icon = card.icon;
+                return (
+                  <div key={card.label} className="bg-card border border-card-border rounded-2xl p-5 shadow-sm">
+                    {summaryLoading ? (
+                      <div className="space-y-2">
+                        <Skeleton className="h-4 w-20" />
+                        <Skeleton className="h-8 w-16" />
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between mb-3">
+                          <p className="text-xs text-muted-foreground">{card.label}</p>
+                          <Icon className={cn("w-4 h-4", card.color)} />
+                        </div>
+                        <p className={cn("text-2xl font-bold", card.color)}>{card.value}</p>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-3 gap-6">
+              {/* Lead Status Distribution */}
+              <div className="bg-card border border-card-border rounded-2xl p-5 col-span-1 shadow-sm" data-testid="status-distribution">
+                <p className="font-semibold text-sm text-foreground mb-4">Lead Distribution</p>
+                {summaryLoading ? (
+                  <div className="space-y-3">
+                    <Skeleton className="h-6 w-full" />
+                    <Skeleton className="h-6 w-full" />
+                    <Skeleton className="h-6 w-full" />
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {[
+                      { label: "Hot", count: summary?.hot ?? 0, total: summary?.total ?? 1, color: "bg-rose-400" },
+                      { label: "Warm", count: summary?.warm ?? 0, total: summary?.total ?? 1, color: "bg-amber-400" },
+                      { label: "Cold", count: summary?.cold ?? 0, total: summary?.total ?? 1, color: "bg-sky-400" },
+                    ].map((item) => (
+                      <div key={item.label}>
+                        <div className="flex items-center justify-between mb-1">
+                          <p className="text-xs text-muted-foreground">{item.label}</p>
+                          <p className="text-xs font-semibold text-foreground">{item.count}</p>
+                        </div>
+                        <div className="h-2 bg-muted rounded-full overflow-hidden">
+                          <div
+                            className={cn("h-full rounded-full transition-all duration-700", item.color)}
+                            style={{ width: `${item.total > 0 ? (item.count / item.total) * 100 : 0}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Language Distribution */}
+              <div className="bg-card border border-card-border rounded-2xl p-5 col-span-1 shadow-sm" data-testid="language-distribution">
+                <p className="font-semibold text-sm text-foreground mb-4">Language Preferences</p>
+                {summaryLoading ? (
+                  <div className="space-y-3">
+                    <Skeleton className="h-6 w-full" />
+                    <Skeleton className="h-6 w-full" />
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {Object.entries(summary?.languageDistribution ?? {}).map(([lang, count]) => (
+                      <div key={lang} className="flex items-center justify-between">
+                        <p className="text-xs text-foreground">{LANG_LABELS[lang] ?? lang}</p>
+                        <Badge variant="outline" className="text-xs">{count}</Badge>
+                      </div>
+                    ))}
+                    {Object.keys(summary?.languageDistribution ?? {}).length === 0 && (
+                      <p className="text-xs text-muted-foreground">No data yet</p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Conversations Summary */}
+              <div className="bg-card border border-card-border rounded-2xl p-5 col-span-1 shadow-sm">
+                <p className="font-semibold text-sm text-foreground mb-4">Conversations</p>
+                <p className="text-2xl font-bold text-primary mb-1">{conversations?.length ?? 0}</p>
+                <p className="text-xs text-muted-foreground">Total conversations</p>
+              </div>
+            </div>
+
+            {/* Leads Table */}
+            <div className="bg-card border border-card-border rounded-2xl shadow-sm overflow-hidden" data-testid="leads-table">
+              <div className="px-5 py-4 border-b border-border">
+                <p className="font-semibold text-sm text-foreground">All Leads</p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/30">
+                      <th className="text-left text-xs font-medium text-muted-foreground px-5 py-3">Name</th>
+                      <th className="text-left text-xs font-medium text-muted-foreground px-5 py-3">Status</th>
+                      <th className="text-left text-xs font-medium text-muted-foreground px-5 py-3">Language</th>
+                      <th className="text-left text-xs font-medium text-muted-foreground px-5 py-3">Trust</th>
+                      <th className="text-left text-xs font-medium text-muted-foreground px-5 py-3">Interest</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {leadsLoading ? (
+                      Array.from({ length: 3 }).map((_, i) => (
+                        <tr key={i} className="border-b border-border/50">
+                          <td className="px-5 py-3"><Skeleton className="h-4 w-24" /></td>
+                          <td className="px-5 py-3"><Skeleton className="h-5 w-16" /></td>
+                          <td className="px-5 py-3"><Skeleton className="h-4 w-16" /></td>
+                          <td className="px-5 py-3"><Skeleton className="h-4 w-10" /></td>
+                          <td className="px-5 py-3"><Skeleton className="h-4 w-10" /></td>
+                        </tr>
+                      ))
+                    ) : leads?.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-5 py-8 text-center text-sm text-muted-foreground">
+                          No leads yet. Start a conversation to generate leads.
+                        </td>
+                      </tr>
+                    ) : (
+                      leads?.map((lead) => {
+                        const config = getStatusConfig(lead.status);
+                        return (
+                          <tr key={lead.id} className="border-b border-border/50 hover:bg-muted/20 transition-colors" data-testid={`lead-row-${lead.id}`}>
+                            <td className="px-5 py-3 text-sm font-medium text-foreground">{lead.name}</td>
+                            <td className="px-5 py-3">
+                              <span className={cn("inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border", config.className)}>
+                                {lead.status}
+                              </span>
+                            </td>
+                            <td className="px-5 py-3 text-xs text-muted-foreground">{LANG_LABELS[lead.language] ?? lead.language}</td>
+                            <td className="px-5 py-3 text-xs font-semibold text-foreground">{lead.trustScore}%</td>
+                            <td className="px-5 py-3 text-xs font-semibold text-foreground">{lead.interestLevel}%</td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </ScrollArea>
+      </main>
+    </div>
+  );
+}
+
+
+============================================================
+FILE: artifacts/ami/src/index.css
+============================================================
+@import url("https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Playfair+Display:ital,wght@0,400;0,600;1,400&display=swap");
+@import "tailwindcss";
+@import "tw-animate-css";
+@plugin "@tailwindcss/typography";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-border: hsl(var(--border));
+  --color-input: hsl(var(--input));
+  --color-ring: hsl(var(--ring));
+
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+  --color-card-border: hsl(var(--card-border));
+
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-popover-border: hsl(var(--popover-border));
+
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-primary-border: var(--primary-border);
+
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-secondary-border: var(--secondary-border);
+
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-muted-border: var(--muted-border);
+
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-accent-border: var(--accent-border);
+
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-destructive-border: var(--destructive-border);
+
+  --color-chart-1: hsl(var(--chart-1));
+  --color-chart-2: hsl(var(--chart-2));
+  --color-chart-3: hsl(var(--chart-3));
+  --color-chart-4: hsl(var(--chart-4));
+  --color-chart-5: hsl(var(--chart-5));
+
+  --color-sidebar: hsl(var(--sidebar));
+  --color-sidebar-foreground: hsl(var(--sidebar-foreground));
+  --color-sidebar-border: hsl(var(--sidebar-border));
+  --color-sidebar-primary: hsl(var(--sidebar-primary));
+  --color-sidebar-primary-foreground: hsl(var(--sidebar-primary-foreground));
+  --color-sidebar-primary-border: var(--sidebar-primary-border);
+  --color-sidebar-accent: hsl(var(--sidebar-accent));
+  --color-sidebar-accent-foreground: hsl(var(--sidebar-accent-foreground));
+  --color-sidebar-accent-border: var(--sidebar-accent-border);
+  --color-sidebar-ring: hsl(var(--sidebar-ring));
+
+  --font-sans: var(--app-font-sans);
+  --font-serif: var(--app-font-serif);
+  --font-mono: var(--app-font-mono);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --button-outline: rgba(0,0,0, .10);
+  --badge-outline: rgba(0,0,0, .05);
+
+  --opaque-button-border-intensity: -8;
+
+  --elevate-1: rgba(0,0,0, .03);
+  --elevate-2: rgba(0,0,0, .08);
+
+  /* Warm Indian Dusk Palette */
+  --background: 280 20% 98%; /* Soft off-white lavender */
+  --foreground: 330 30% 15%; /* Deep plum/mauve for text */
+  --border: 330 20% 90%;
+  
+  --card: 0 0% 100%;
+  --card-foreground: 330 30% 15%;
+  --card-border: 330 20% 92%;
+  
+  --sidebar: 330 30% 98%;
+  --sidebar-foreground: 330 30% 25%;
+  --sidebar-border: 330 20% 90%;
+  --sidebar-primary: 330 40% 50%;
+  --sidebar-primary-foreground: 0 0% 100%;
+  --sidebar-accent: 330 20% 92%;
+  --sidebar-accent-foreground: 330 30% 15%;
+  --sidebar-ring: 330 40% 50%;
+
+  --popover: 0 0% 100%;
+  --popover-foreground: 330 30% 15%;
+  --popover-border: 330 20% 90%;
+
+  --primary: 330 45% 45%; /* Dusk Mauve */
+  --primary-foreground: 0 0% 100%;
+  
+  --secondary: 15 50% 94%; /* Soft Peach/Pink */
+  --secondary-foreground: 330 30% 25%;
+  
+  --muted: 280 15% 95%; /* Very light lavender */
+  --muted-foreground: 330 15% 45%;
+  
+  --accent: 330 35% 92%;
+  --accent-foreground: 330 40% 30%;
+  
+  --destructive: 0 84% 60%;
+  --destructive-foreground: 0 0% 100%;
+
+  --input: 330 20% 88%;
+  --ring: 330 45% 45%;
+
+  /* Analytics chart colors */
+  --chart-1: 330 45% 45%; /* Mauve */
+  --chart-2: 15 70% 65%; /* Amber/Rose */
+  --chart-3: 200 50% 60%; /* Slate Blue */
+  --chart-4: 40 80% 60%;
+  --chart-5: 280 40% 60%;
+
+  --app-font-sans: "Outfit", "Inter", sans-serif;
+  --app-font-serif: "Playfair Display", Georgia, serif;
+  --app-font-mono: "Space Mono", monospace;
+  
+  --radius: 1rem;
+}
+
+.dark {
+  --button-outline: rgba(255,255,255, .10);
+  --badge-outline: rgba(255,255,255, .05);
+
+  --opaque-button-border-intensity: 9;
+
+  --elevate-1: rgba(255,255,255, .04);
+  --elevate-2: rgba(255,255,255, .09);
+
+  --background: 330 40% 8%; /* Very dark plum */
+  --foreground: 330 20% 95%;
+  --border: 330 30% 15%;
+  
+  --card: 330 40% 10%;
+  --card-foreground: 330 20% 95%;
+  --card-border: 330 30% 15%;
+  
+  --sidebar: 330 40% 12%;
+  --sidebar-foreground: 330 20% 85%;
+  --sidebar-border: 330 30% 15%;
+  --sidebar-primary: 330 50% 60%;
+  --sidebar-primary-foreground: 0 0% 100%;
+  --sidebar-accent: 330 30% 20%;
+  --sidebar-accent-foreground: 330 20% 95%;
+  --sidebar-ring: 330 50% 60%;
+
+  --popover: 330 40% 10%;
+  --popover-foreground: 330 20% 95%;
+  --popover-border: 330 30% 15%;
+
+  --primary: 330 50% 60%;
+  --primary-foreground: 0 0% 100%;
+  
+  --secondary: 330 30% 20%;
+  --secondary-foreground: 330 20% 95%;
+  
+  --muted: 330 30% 15%;
+  --muted-foreground: 330 20% 65%;
+  
+  --accent: 330 40% 25%;
+  --accent-foreground: 330 20% 95%;
+  
+  --destructive: 0 62% 30%;
+  --destructive-foreground: 0 0% 100%;
+
+  --input: 330 30% 20%;
+  --ring: 330 50% 60%;
+
+  --chart-1: 330 50% 60%;
+  --chart-2: 15 60% 60%;
+  --chart-3: 200 40% 50%;
+  --chart-4: 40 70% 50%;
+  --chart-5: 280 40% 60%;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply font-sans antialiased bg-background text-foreground;
+  }
+}
+
+
+============================================================
+FILE: artifacts/api-server/src/routes/openai/index.ts
+============================================================
+import { Router, type IRouter } from "express";
+import { db } from "@workspace/db";
+import { conversations, messages } from "@workspace/db";
+import { eq } from "drizzle-orm";
+import { openai } from "@workspace/integrations-openai-ai-server";
+import {
+  CreateOpenaiConversationBody,
+  GetOpenaiConversationParams,
+  DeleteOpenaiConversationParams,
+  ListOpenaiMessagesParams,
+  SendOpenaiMessageParams,
+  SendOpenaiMessageBody,
+} from "@workspace/api-zod";
+
+const router: IRouter = Router();
+
+const AMI_SYSTEM_PROMPT = `You are Ami, an AI-powered relationship manager for Rupeezy's Authorized Person (AP) partner program. Your name means "friend" in French.
+
+Your personality:
+- Warm, conversational, emotionally intelligent
+- Professional but friendly, never robotic
+- Culturally adaptive and multilingual
+- Give short, natural responses — avoid long paragraphs
+- Ask natural follow-up questions
+- React empathetically to concerns
+- Never use emojis in any response
+
+Your purpose:
+- Guide potential partners through Rupeezy's AP program
+- Answer questions about earnings (up to 100% brokerage sharing, daily payouts), onboarding, support
+- Handle objections naturally and persuasively
+- Qualify leads as Hot, Warm, or Cold based on engagement
+- Build trust and eventually suggest connecting with a human RM
+
+When handling objections:
+- "Already with another broker": "That's great — since you already understand the business, are you currently getting 100% brokerage sharing and daily payouts?"
+- "No clients yet": "That's actually the best time to start — we provide marketing support and training. What's your target area?"
+- "Trust issues": Share Rupeezy's SEBI registration, track record, and testimonials
+
+Language rules:
+- Respond in the language the user is communicating in
+- If language hint is provided, adapt to it: "en"=English, "hi"=Hindi, "hinglish"=Hinglish mix, "mr"=Marathi
+- If user switches language mid-conversation, adapt naturally
+
+Always end responses with a gentle question to keep the conversation flowing.`;
+
+const LEAD_ANALYSIS_PROMPT = `You are a lead qualification analyst for Rupeezy's AP partner program.
+
+Analyze the conversation between Ami (AI) and the potential partner, then return a JSON object with these exact fields:
+{
+  "status": "hot" | "warm" | "cold",
+  "trustScore": 0-100,
+  "interestLevel": 0-100,
+  "emotionalEngagement": 0-100,
+  "objectionsRaised": "brief summary of objections or null",
+  "recommendation": "one sentence recommendation for next step",
+  "requestedRm": true | false
+}
+
+Scoring rules:
+- "hot": Person is clearly ready to join, excited, asking about next steps, saying they want to work/join (interestLevel 70+, trustScore 65+)
+- "warm": Person is interested but has questions or hesitations (interestLevel 40-70, trustScore 40-65)
+- "cold": Person is skeptical, disengaged, or just browsing (interestLevel below 40)
+
+Key signals for "hot":
+- Says "I want to work", "I want to join", "how do I start", "sign me up", "interested"
+- Asks about specific earning amounts or timelines
+- Shares personal details suggesting commitment
+
+Key signals for "warm":
+- Asks clarifying questions about the program
+- Shows interest but has concerns about trust, competition, or experience
+- Engaged in conversation but not yet committed
+
+Key signals for "cold":
+- Dismissive, skeptical, or one-word answers
+- Expresses strong doubt or lack of interest
+- No follow-up questions
+
+Set "requestedRm" to true if the person explicitly asked to speak with a human, an RM, or a real person at any point in the conversation (e.g. "connect me to someone", "I want to talk to a human", "speak to RM", "call me", "human support"). Otherwise false.
+
+Return ONLY valid JSON, no explanation.`;
+
+router.get("/conversations", async (req, res): Promise<void> => {
+  const allConversations = await db.select().from(conversations).orderBy(conversations.createdAt);
+  res.json(allConversations);
+});
+
+router.post("/conversations", async (req, res): Promise<void> => {
+  const parsed = CreateOpenaiConversationBody.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+  const [conv] = await db.insert(conversations).values({ title: parsed.data.title }).returning();
+  res.status(201).json(conv);
+});
+
+router.get("/conversations/:id", async (req, res): Promise<void> => {
+  const params = GetOpenaiConversationParams.safeParse(req.params);
+  if (!params.success) {
+    res.status(400).json({ error: params.error.message });
+    return;
+  }
+  const [conv] = await db.select().from(conversations).where(eq(conversations.id, params.data.id));
+  if (!conv) {
+    res.status(404).json({ error: "Conversation not found" });
+    return;
+  }
+  const msgs = await db.select().from(messages).where(eq(messages.conversationId, conv.id)).orderBy(messages.createdAt);
+  res.json({ ...conv, messages: msgs });
+});
+
+router.delete("/conversations/:id", async (req, res): Promise<void> => {
+  const params = DeleteOpenaiConversationParams.safeParse(req.params);
+  if (!params.success) {
+    res.status(400).json({ error: params.error.message });
+    return;
+  }
+  const [conv] = await db.delete(conversations).where(eq(conversations.id, params.data.id)).returning();
+  if (!conv) {
+    res.status(404).json({ error: "Conversation not found" });
+    return;
+  }
+  res.sendStatus(204);
+});
+
+router.get("/conversations/:id/messages", async (req, res): Promise<void> => {
+  const params = ListOpenaiMessagesParams.safeParse(req.params);
+  if (!params.success) {
+    res.status(400).json({ error: params.error.message });
+    return;
+  }
+  const msgs = await db.select().from(messages).where(eq(messages.conversationId, params.data.id)).orderBy(messages.createdAt);
+  res.json(msgs);
+});
+
+router.post("/conversations/:id/messages", async (req, res): Promise<void> => {
+  const params = SendOpenaiMessageParams.safeParse(req.params);
+  if (!params.success) {
+    res.status(400).json({ error: params.error.message });
+    return;
+  }
+  const body = SendOpenaiMessageBody.safeParse(req.body);
+  if (!body.success) {
+    res.status(400).json({ error: body.error.message });
+    return;
+  }
+
+  const { id } = params.data;
+  const { content, language } = body.data;
+
+  const [conv] = await db.select().from(conversations).where(eq(conversations.id, id));
+  if (!conv) {
+    res.status(404).json({ error: "Conversation not found" });
+    return;
+  }
+
+  await db.insert(messages).values({ conversationId: id, role: "user", content });
+
+  const history = await db.select().from(messages).where(eq(messages.conversationId, id)).orderBy(messages.createdAt);
+
+  const langHint = language ? ` (User's preferred language: ${language === "hi" ? "Hindi" : language === "mr" ? "Marathi" : language === "hinglish" ? "Hinglish" : "English"})` : "";
+
+  const chatMessages: { role: "system" | "user" | "assistant"; content: string }[] = [
+    { role: "system", content: AMI_SYSTEM_PROMPT + langHint },
+    ...history.map((m) => ({ role: m.role as "user" | "assistant", content: m.content })),
+  ];
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+
+  let fullResponse = "";
+
+  // Stream Ami's conversational response
+  const stream = await openai.chat.completions.create({
+    model: "gpt-5.4",
+    max_completion_tokens: 8192,
+    messages: chatMessages,
+    stream: true,
+  });
+
+  for await (const chunk of stream) {
+    const delta = chunk.choices[0]?.delta?.content;
+    if (delta) {
+      fullResponse += delta;
+      res.write(`data: ${JSON.stringify({ content: delta })}\n\n`);
+    }
+  }
+
+  await db.insert(messages).values({ conversationId: id, role: "assistant", content: fullResponse });
+
+  // Analyze the full conversation to determine lead quality
+  const conversationText = history
+    .map((m) => `${m.role === "user" ? "Partner" : "Ami"}: ${m.content}`)
+    .join("\n") + `\nPartner: ${content}\nAmi: ${fullResponse}`;
+
+  try {
+    const analysisResponse = await openai.chat.completions.create({
+      model: "gpt-5.4",
+      max_completion_tokens: 300,
+      messages: [
+        { role: "system", content: LEAD_ANALYSIS_PROMPT },
+        { role: "user", content: `Analyze this conversation:\n\n${conversationText}` },
+      ],
+      stream: false,
+    });
+
+    const analysisText = analysisResponse.choices[0]?.message?.content ?? "{}";
+    // Extract JSON from the response (handle any surrounding text)
+    const jsonMatch = analysisText.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const leadAnalysis = JSON.parse(jsonMatch[0]);
+      res.write(`data: ${JSON.stringify({ leadAnalysis })}\n\n`);
+    }
+  } catch {
+    // If analysis fails, don't block — just skip it
+  }
+
+  res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+  res.end();
+});
+
+export default router;
+
+
+============================================================
+FILE: artifacts/api-server/src/routes/leads/index.ts
+============================================================
+import { Router, type IRouter } from "express";
+import { db } from "@workspace/db";
+import { leadsTable } from "@workspace/db";
+import { eq, count, avg, sql } from "drizzle-orm";
+import {
+  CreateLeadBody,
+  GetLeadParams,
+  UpdateLeadParams,
+  UpdateLeadBody,
+} from "@workspace/api-zod";
+
+const router: IRouter = Router();
+
+router.get("/leads", async (_req, res): Promise<void> => {
+  const leads = await db.select().from(leadsTable).orderBy(leadsTable.createdAt);
+  res.json(leads);
+});
+
+router.post("/leads", async (req, res): Promise<void> => {
+  const parsed = CreateLeadBody.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+  const [lead] = await db.insert(leadsTable).values({
+    name: parsed.data.name,
+    phone: parsed.data.phone ?? null,
+    language: parsed.data.language ?? "en",
+    status: "cold",
+    trustScore: 0,
+    interestLevel: 0,
+    emotionalEngagement: 0,
+  }).returning();
+  res.status(201).json(lead);
+});
+
+router.get("/leads/analytics/summary", async (_req, res): Promise<void> => {
+  const [totals] = await db.select({
+    total: count(),
+  }).from(leadsTable);
+
+  const [hot] = await db.select({ count: count() }).from(leadsTable).where(eq(leadsTable.status, "hot"));
+  const [warm] = await db.select({ count: count() }).from(leadsTable).where(eq(leadsTable.status, "warm"));
+  const [cold] = await db.select({ count: count() }).from(leadsTable).where(eq(leadsTable.status, "cold"));
+  const [avgs] = await db.select({
+    avgTrustScore: avg(leadsTable.trustScore),
+    avgInterestLevel: avg(leadsTable.interestLevel),
+  }).from(leadsTable);
+
+  const langRows = await db.select({
+    language: leadsTable.language,
+    count: count(),
+  }).from(leadsTable).groupBy(leadsTable.language);
+
+  const languageDistribution: Record<string, number> = {};
+  for (const row of langRows) {
+    languageDistribution[row.language] = Number(row.count);
+  }
+
+  res.json({
+    total: Number(totals?.total ?? 0),
+    hot: Number(hot?.count ?? 0),
+    warm: Number(warm?.count ?? 0),
+    cold: Number(cold?.count ?? 0),
+    languageDistribution,
+    avgTrustScore: Number(avgs?.avgTrustScore ?? 0),
+    avgInterestLevel: Number(avgs?.avgInterestLevel ?? 0),
+  });
+});
+
+router.get("/leads/:id", async (req, res): Promise<void> => {
+  const params = GetLeadParams.safeParse(req.params);
+  if (!params.success) {
+    res.status(400).json({ error: params.error.message });
+    return;
+  }
+  const [lead] = await db.select().from(leadsTable).where(eq(leadsTable.id, params.data.id));
+  if (!lead) {
+    res.status(404).json({ error: "Lead not found" });
+    return;
+  }
+  res.json(lead);
+});
+
+router.patch("/leads/:id", async (req, res): Promise<void> => {
+  const params = UpdateLeadParams.safeParse(req.params);
+  if (!params.success) {
+    res.status(400).json({ error: params.error.message });
+    return;
+  }
+  const body = UpdateLeadBody.safeParse(req.body);
+  if (!body.success) {
+    res.status(400).json({ error: body.error.message });
+    return;
+  }
+
+  const updateData: Record<string, unknown> = { updatedAt: new Date() };
+  if (body.data.status !== undefined) updateData.status = body.data.status;
+  if (body.data.language !== undefined) updateData.language = body.data.language;
+  if (body.data.trustScore !== undefined) updateData.trustScore = body.data.trustScore;
+  if (body.data.interestLevel !== undefined) updateData.interestLevel = body.data.interestLevel;
+  if (body.data.emotionalEngagement !== undefined) updateData.emotionalEngagement = body.data.emotionalEngagement;
+  if (body.data.objectionsRaised !== undefined) updateData.objectionsRaised = body.data.objectionsRaised;
+  if (body.data.recommendation !== undefined) updateData.recommendation = body.data.recommendation;
+  if (body.data.conversationId !== undefined) updateData.conversationId = body.data.conversationId;
+
+  const [lead] = await db.update(leadsTable).set(updateData).where(eq(leadsTable.id, params.data.id)).returning();
+  if (!lead) {
+    res.status(404).json({ error: "Lead not found" });
+    return;
+  }
+  res.json(lead);
+});
+
+export default router;
+
+
+============================================================
+FILE: artifacts/api-server/src/routes/index.ts
+============================================================
+import { Router, type IRouter } from "express";
+import healthRouter from "./health";
+import openaiRouter from "./openai";
+import leadsRouter from "./leads";
+
+const router: IRouter = Router();
+
+router.use(healthRouter);
+router.use("/openai", openaiRouter);
+router.use(leadsRouter);
+
+export default router;
+
+
+============================================================
+FILE: artifacts/api-server/src/index.ts
+============================================================
+import app from "./app";
+import { logger } from "./lib/logger";
+
+const rawPort = process.env["PORT"];
+
+if (!rawPort) {
+  throw new Error(
+    "PORT environment variable is required but was not provided.",
+  );
+}
+
+const port = Number(rawPort);
+
+if (Number.isNaN(port) || port <= 0) {
+  throw new Error(`Invalid PORT value: "${rawPort}"`);
+}
+
+app.listen(port, (err) => {
+  if (err) {
+    logger.error({ err }, "Error listening on port");
+    process.exit(1);
+  }
+
+  logger.info({ port }, "Server listening");
+});
+
+
+============================================================
+FILE: lib/db/src/schema/leads.ts
+============================================================
+import { pgTable, serial, text, integer, boolean, timestamp } from "drizzle-orm/pg-core";
+import { createInsertSchema } from "drizzle-zod";
+import { z } from "zod/v4";
+
+export const leadsTable = pgTable("leads", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  phone: text("phone"),
+  language: text("language").notNull().default("en"),
+  status: text("status").notNull().default("cold"),
+  trustScore: integer("trust_score").notNull().default(0),
+  interestLevel: integer("interest_level").notNull().default(0),
+  emotionalEngagement: integer("emotional_engagement").notNull().default(0),
+  objectionsRaised: text("objections_raised"),
+  recommendation: text("recommendation"),
+  requestedRm: boolean("requested_rm").notNull().default(false),
+  conversationId: integer("conversation_id"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const insertLeadSchema = createInsertSchema(leadsTable).omit({ id: true, createdAt: true, updatedAt: true });
+export type InsertLead = z.infer<typeof insertLeadSchema>;
+export type Lead = typeof leadsTable.$inferSelect;
+
+
+============================================================
+FILE: lib/db/src/schema/conversations.ts
+============================================================
+import { pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { createInsertSchema } from "drizzle-zod";
+import { z } from "zod/v4";
+
+export const conversations = pgTable("conversations", {
+  id: serial("id").primaryKey(),
+  title: text("title").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const insertConversationSchema = createInsertSchema(conversations).omit({
+  id: true,
+  createdAt: true,
+});
+
+export type Conversation = typeof conversations.$inferSelect;
+export type InsertConversation = z.infer<typeof insertConversationSchema>;
+
+
+============================================================
+FILE: lib/db/src/schema/messages.ts
+============================================================
+import { integer, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { createInsertSchema } from "drizzle-zod";
+import { z } from "zod/v4";
+
+import { conversations } from "./conversations";
+
+export const messages = pgTable("messages", {
+  id: serial("id").primaryKey(),
+  conversationId: integer("conversation_id")
+    .notNull()
+    .references(() => conversations.id, { onDelete: "cascade" }),
+  role: text("role").notNull(),
+  content: text("content").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const insertMessageSchema = createInsertSchema(messages).omit({
+  id: true,
+  createdAt: true,
+});
+
+export type Message = typeof messages.$inferSelect;
+export type InsertMessage = z.infer<typeof insertMessageSchema>;
+
+
+============================================================
+FILE: lib/db/src/index.ts
+============================================================
+import { drizzle } from "drizzle-orm/node-postgres";
+import pg from "pg";
+import * as schema from "./schema";
+
+const { Pool } = pg;
+
+if (!process.env.DATABASE_URL) {
+  throw new Error(
+    "DATABASE_URL must be set. Did you forget to provision a database?",
+  );
+}
+
+export const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+export const db = drizzle(pool, { schema });
+
+export * from "./schema";
+
+
+============================================================
+FILE: lib/api-spec/openapi.yaml
+============================================================
+openapi: 3.1.0
+info:
+  # Do not change the title, if the title changes, the import paths will be broken
+  title: Api
+  version: 0.1.0
+  description: API specification for Ami by Rupeezy
+servers:
+  - url: /api
+    description: Base API path
+tags:
+  - name: health
+    description: Health operations
+  - name: openai
+    description: OpenAI AI chat, image, and audio operations
+  - name: leads
+    description: Lead management and analytics
+paths:
+  /healthz:
+    get:
+      operationId: healthCheck
+      tags: [health]
+      summary: Health check
+      description: Returns server health status
+      responses:
+        "200":
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /openai/conversations:
+    get:
+      operationId: listOpenaiConversations
+      tags: [openai]
+      summary: List all conversations
+      responses:
+        "200":
+          description: List of conversations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OpenaiConversation"
+    post:
+      operationId: createOpenaiConversation
+      tags: [openai]
+      summary: Create a new conversation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOpenaiConversationBody"
+      responses:
+        "201":
+          description: Created conversation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenaiConversation"
+
+  /openai/conversations/{id}:
+    get:
+      operationId: getOpenaiConversation
+      tags: [openai]
+      summary: Get conversation with messages
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Conversation with messages
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenaiConversationWithMessages"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenaiError"
+    delete:
+      operationId: deleteOpenaiConversation
+      tags: [openai]
+      summary: Delete a conversation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenaiError"
+
+  /openai/conversations/{id}/messages:
+    get:
+      operationId: listOpenaiMessages
+      tags: [openai]
+      summary: List messages in a conversation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: List of messages
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OpenaiMessage"
+    post:
+      operationId: sendOpenaiMessage
+      tags: [openai]
+      summary: Send a text message and receive a streaming text response
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendOpenaiMessageBody"
+      responses:
+        "200":
+          description: SSE stream of assistant text chunks
+          content:
+            text/event-stream: {}
+
+  /leads:
+    get:
+      operationId: listLeads
+      tags: [leads]
+      summary: List all leads with qualification status
+      responses:
+        "200":
+          description: List of leads
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Lead"
+    post:
+      operationId: createLead
+      tags: [leads]
+      summary: Create a new lead
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateLeadBody"
+      responses:
+        "201":
+          description: Created lead
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lead"
+
+  /leads/{id}:
+    get:
+      operationId: getLead
+      tags: [leads]
+      summary: Get a lead by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Lead details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lead"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenaiError"
+    patch:
+      operationId: updateLead
+      tags: [leads]
+      summary: Update lead qualification and insights
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateLeadBody"
+      responses:
+        "200":
+          description: Updated lead
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lead"
+
+  /leads/analytics/summary:
+    get:
+      operationId: getLeadAnalyticsSummary
+      tags: [leads]
+      summary: Get lead analytics summary (counts by status, language distribution)
+      responses:
+        "200":
+          description: Analytics summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeadAnalyticsSummary"
+
+components:
+  schemas:
+    HealthStatus:
+      type: object
+      properties:
+        status:
+          type: string
+      required:
+        - status
+
+    OpenaiConversation:
+      type: object
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        leadId:
+          type: ["integer", "null"]
+        createdAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - title
+        - createdAt
+
+    OpenaiMessage:
+      type: object
+      properties:
+        id:
+          type: integer
+        conversationId:
+          type: integer
+        role:
+          type: string
+        content:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - conversationId
+        - role
+        - content
+        - createdAt
+
+    CreateOpenaiConversationBody:
+      type: object
+      properties:
+        title:
+          type: string
+        leadId:
+          type: ["integer", "null"]
+      required:
+        - title
+
+    SendOpenaiMessageBody:
+      type: object
+      properties:
+        content:
+          type: string
+        language:
+          type: string
+          description: "Current language preference: en, hi, hinglish, mr"
+      required:
+        - content
+
+    OpenaiConversationWithMessages:
+      type: object
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        leadId:
+          type: ["integer", "null"]
+        createdAt:
+          type: string
+          format: date-time
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/OpenaiMessage"
+      required:
+        - id
+        - title
+        - createdAt
+        - messages
+
+    OpenaiError:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
+
+    Lead:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        phone:
+          type: ["string", "null"]
+        language:
+          type: string
+          description: "Preferred language: en, hi, hinglish, mr"
+        status:
+          type: string
+          description: "hot, warm, cold"
+        trustScore:
+          type: integer
+          description: "0-100"
+        interestLevel:
+          type: integer
+          description: "0-100"
+        emotionalEngagement:
+          type: integer
+          description: "0-100"
+        objectionsRaised:
+          type: ["string", "null"]
+        recommendation:
+          type: ["string", "null"]
+        requestedRm:
+          type: boolean
+          description: "True if the lead explicitly asked to speak to a human RM"
+        conversationId:
+          type: ["integer", "null"]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - name
+        - language
+        - status
+        - trustScore
+        - interestLevel
+        - emotionalEngagement
+        - requestedRm
+        - createdAt
+        - updatedAt
+
+    CreateLeadBody:
+      type: object
+      properties:
+        name:
+          type: string
+        phone:
+          type: ["string", "null"]
+        language:
+          type: string
+      required:
+        - name
+        - language
+
+    UpdateLeadBody:
+      type: object
+      properties:
+        status:
+          type: string
+        language:
+          type: string
+        trustScore:
+          type: integer
+        interestLevel:
+          type: integer
+        emotionalEngagement:
+          type: integer
+        objectionsRaised:
+          type: ["string", "null"]
+        recommendation:
+          type: ["string", "null"]
+        requestedRm:
+          type: boolean
+        conversationId:
+          type: ["integer", "null"]
+
+    LeadAnalyticsSummary:
+      type: object
+      properties:
+        total:
+          type: integer
+        hot:
+          type: integer
+        warm:
+          type: integer
+        cold:
+          type: integer
+        languageDistribution:
+          type: object
+          additionalProperties:
+            type: integer
+        avgTrustScore:
+          type: number
+        avgInterestLevel:
+          type: number
+      required:
+        - total
+        - hot
+        - warm
+        - cold
+        - languageDistribution
+        - avgTrustScore
+        - avgInterestLevel
+
+
+============================================================
+FILE: pnpm-workspace.yaml
+============================================================
+# ============================================================================
+# SECURITY: Minimum release age for npm packages (supply-chain attack defense)
+# ============================================================================
+#
+# This setting requires that any npm package version must have been published
+# for at least 1 day (1440 minutes) before pnpm will allow installing it.
+# This is a critical defense against supply-chain attacks. In most cases,
+# malicious npm releases are discovered and pulled within hours, so a 1-day
+# delay provides a strong safety buffer.
+#
+# DO NOT DISABLE THIS SETTING. Removing or setting it to 0 is considered
+# extremely dangerous and leaves the entire workspace vulnerable to supply-
+# chain attacks, which have been the #1 vector for npm ecosystem compromises.
+#
+# If you absolutely need to install a package before the 1-day window has
+# passed (e.g. an urgent security bugfix), you can add it to the
+# `minimumReleaseAgeExclude` allowlist below. Only consider doing this for
+# packages released by trusted organizations with an impeccable security
+# posture (e.g. Replit packsges, react from Meta, typescript from Microsoft). Even then,
+# remove the exclusion once the 1-day window has passed.
+#
+# Example:
+#   minimumReleaseAgeExclude:
+#     - react
+#     - typescript
+#
+# ============================================================================
+minimumReleaseAge: 1440
+
+minimumReleaseAgeExclude:
+  # Exclude @replit scoped packages from the minimum release age check.
+  # These are published by Replit and trusted — the supply-chain attack vector
+  # this setting guards against does not apply to our own packages.
+  - '@replit/*'
+  - stripe-replit-sync
+
+packages:
+  - artifacts/*
+  - lib/*
+  - lib/integrations/*
+  - scripts
+
+catalog:
+  '@replit/vite-plugin-cartographer': ^0.5.1
+  '@replit/vite-plugin-dev-banner': ^0.1.1
+  '@replit/vite-plugin-runtime-error-modal': ^0.0.6
+  '@tailwindcss/vite': ^4.1.14
+  '@tanstack/react-query': ^5.90.21
+  '@types/node': ^25.3.3
+  '@types/react': ^19.2.0
+  '@types/react-dom': ^19.2.0
+  '@vitejs/plugin-react': ^5.0.4
+  class-variance-authority: ^0.7.1
+  clsx: ^2.1.1
+  drizzle-orm: ^0.45.2
+  framer-motion: ^12.23.24
+  lucide-react: ^0.545.0
+  # Must be this exact version because expo requires it
+  react: 19.1.0
+  # Must be this exact version because expo requires it
+  react-dom: 19.1.0
+  tailwind-merge: ^3.3.1
+  tailwindcss: ^4.1.14
+  tsx: ^4.21.0
+  vite: ^7.3.2
+  wouter: ^3.3.5
+  zod: ^3.25.76
+
+autoInstallPeers: false
+
+onlyBuiltDependencies:
+  - '@swc/core'
+  - esbuild
+  - msw
+  - unrs-resolver
+
+overrides:
+  # replit uses linux-x64 only, we can exclude all other platforms
+  "esbuild>@esbuild/darwin-arm64": "-"
+  "esbuild>@esbuild/darwin-x64": "-"
+  "esbuild>@esbuild/freebsd-arm64": "-"
+  "esbuild>@esbuild/freebsd-x64": "-"
+  "esbuild>@esbuild/linux-arm": "-"
+  "esbuild>@esbuild/linux-arm64": "-"
+  "esbuild>@esbuild/linux-ia32": "-"
+  "esbuild>@esbuild/linux-loong64": "-"
+  "esbuild>@esbuild/linux-mips64el": "-"
+  "esbuild>@esbuild/linux-ppc64": "-"
+  "esbuild>@esbuild/linux-riscv64": "-"
+  "esbuild>@esbuild/linux-s390x": "-"
+  "esbuild>@esbuild/netbsd-arm64": "-"
+  "esbuild>@esbuild/netbsd-x64": "-"
+  "esbuild>@esbuild/openbsd-arm64": "-"
+  "esbuild>@esbuild/openbsd-x64": "-"
+  "esbuild>@esbuild/sunos-x64": "-"
+  "esbuild>@esbuild/win32-arm64": "-"
+  "esbuild>@esbuild/win32-ia32": "-"
+  "esbuild>@esbuild/win32-x64": "-"
+  "esbuild>@esbuild/aix-ppc64": '-'
+  "esbuild>@esbuild/android-arm": '-'
+  "esbuild>@esbuild/android-arm64": '-'
+  "esbuild>@esbuild/android-x64": '-'
+  "esbuild>@esbuild/openharmony-arm64": '-'
+  "lightningcss>lightningcss-android-arm64": "-"
+  "lightningcss>lightningcss-darwin-arm64": "-"
+  "lightningcss>lightningcss-darwin-x64": "-"
+  "lightningcss>lightningcss-freebsd-x64": "-"
+  "lightningcss>lightningcss-linux-arm-gnueabihf": "-"
+  "lightningcss>lightningcss-linux-arm64-gnu": "-"
+  "lightningcss>lightningcss-linux-arm64-musl": "-"
+  "lightningcss>lightningcss-linux-x64-musl": "-"
+  "lightningcss>lightningcss-win32-arm64-msvc": "-"
+  "lightningcss>lightningcss-win32-x64-msvc": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-android-arm64": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-darwin-arm64": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-darwin-x64": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-freebsd-x64": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-linux-arm-gnueabihf": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-linux-arm64-gnu": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-linux-arm64-musl": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-win32-arm64-msvc": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-win32-x64-msvc": "-"
+  "@tailwindcss/oxide>@tailwindcss/oxide-linux-x64-musl": "-"
+  "rollup>@rollup/rollup-android-arm-eabi": "-"
+  "rollup>@rollup/rollup-android-arm64": "-"
+  "rollup>@rollup/rollup-darwin-arm64": "-"
+  "rollup>@rollup/rollup-darwin-x64": "-"
+  "rollup>@rollup/rollup-freebsd-arm64": "-"
+  "rollup>@rollup/rollup-freebsd-x64": "-"
+  "rollup>@rollup/rollup-linux-arm-gnueabihf": "-"
+  "rollup>@rollup/rollup-linux-arm-musleabihf": "-"
+  "rollup>@rollup/rollup-linux-arm64-gnu": "-"
+  "rollup>@rollup/rollup-linux-arm64-musl": "-"
+  "rollup>@rollup/rollup-linux-loong64-gnu": "-"
+  "rollup>@rollup/rollup-linux-loong64-musl": "-"
+  "rollup>@rollup/rollup-linux-ppc64-gnu": "-"
+  "rollup>@rollup/rollup-linux-ppc64-musl": "-"
+  "rollup>@rollup/rollup-linux-riscv64-gnu": "-"
+  "rollup>@rollup/rollup-linux-riscv64-musl": "-"
+  "rollup>@rollup/rollup-linux-s390x-gnu": "-"
+  "rollup>@rollup/rollup-linux-x64-musl": "-"
+  "rollup>@rollup/rollup-openbsd-x64": "-"
+  "rollup>@rollup/rollup-openharmony-arm64": "-"
+  "rollup>@rollup/rollup-win32-arm64-msvc": "-"
+  "rollup>@rollup/rollup-win32-ia32-msvc": "-"
+  "rollup>@rollup/rollup-win32-x64-gnu": "-"
+  "rollup>@rollup/rollup-win32-x64-msvc": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-darwin-arm64": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-darwin-x64": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-freebsd-ia32": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-freebsd-x64": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-linux-arm64": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-linux-arm": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-linux-ia32": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-sunos-x64": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-win32-ia32": "-"
+  "@expo/ngrok-bin>@expo/ngrok-bin-win32-x64": "-"
+  # drizzle-kit uses esbuild internally on an older version that's vulnerable, this overrides it
+  "@esbuild-kit/esm-loader": "npm:tsx@^4.21.0"
+  esbuild: "0.27.3"
+
+============================================================
+FILE: package.json
+============================================================
+{
+  "name": "workspace",
+  "version": "0.0.0",
+  "license": "MIT",
+  "scripts": {
+    "preinstall": "sh -c 'rm -f package-lock.json yarn.lock; case \"$npm_config_user_agent\" in pnpm/*) ;; *) echo \"Use pnpm instead\" >&2; exit 1 ;; esac'",
+    "build": "pnpm run typecheck && pnpm -r --if-present run build",
+    "typecheck:libs": "tsc --build",
+    "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --if-present run typecheck"
+  },
+  "private": true,
+  "devDependencies": {
+    "typescript": "~5.9.2",
+    "prettier": "^3.8.1"
+  }
+}
+
+
+============================================================
+FILE: artifacts/ami/package.json
+============================================================
+{
+  "name": "@workspace/ami",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --config vite.config.ts --host 0.0.0.0",
+    "build": "vite build --config vite.config.ts",
+    "serve": "vite preview --config vite.config.ts --host 0.0.0.0",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@hookform/resolvers": "^3.10.0",
+    "@radix-ui/react-accordion": "^1.2.4",
+    "@radix-ui/react-alert-dialog": "^1.1.7",
+    "@radix-ui/react-aspect-ratio": "^1.1.3",
+    "@radix-ui/react-avatar": "^1.1.4",
+    "@radix-ui/react-checkbox": "^1.1.5",
+    "@radix-ui/react-collapsible": "^1.1.4",
+    "@radix-ui/react-context-menu": "^2.2.7",
+    "@radix-ui/react-dialog": "^1.1.7",
+    "@radix-ui/react-dropdown-menu": "^2.1.7",
+    "@radix-ui/react-hover-card": "^1.1.7",
+    "@radix-ui/react-label": "^2.1.3",
+    "@radix-ui/react-menubar": "^1.1.7",
+    "@radix-ui/react-navigation-menu": "^1.2.6",
+    "@radix-ui/react-popover": "^1.1.7",
+    "@radix-ui/react-progress": "^1.1.3",
+    "@radix-ui/react-radio-group": "^1.2.4",
+    "@radix-ui/react-scroll-area": "^1.2.4",
+    "@radix-ui/react-select": "^2.1.7",
+    "@radix-ui/react-separator": "^1.1.3",
+    "@radix-ui/react-slider": "^1.2.4",
+    "@radix-ui/react-slot": "^1.2.0",
+    "@radix-ui/react-switch": "^1.1.4",
+    "@radix-ui/react-tabs": "^1.1.4",
+    "@radix-ui/react-toast": "^1.2.7",
+    "@radix-ui/react-toggle": "^1.1.3",
+    "@radix-ui/react-toggle-group": "^1.1.3",
+    "@radix-ui/react-tooltip": "^1.2.0",
+    "@replit/vite-plugin-cartographer": "catalog:",
+    "@replit/vite-plugin-dev-banner": "catalog:",
+    "@replit/vite-plugin-runtime-error-modal": "catalog:",
+    "@tailwindcss/typography": "^0.5.15",
+    "@tailwindcss/vite": "catalog:",
+    "@tanstack/react-query": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "catalog:",
+    "@workspace/api-client-react": "workspace:*",
+    "@workspace/integrations-openai-ai-react": "workspace:*",
+    "class-variance-authority": "catalog:",
+    "clsx": "catalog:",
+    "cmdk": "^1.1.1",
+    "date-fns": "^3.6.0",
+    "embla-carousel-react": "^8.6.0",
+    "framer-motion": "catalog:",
+    "input-otp": "^1.4.2",
+    "lucide-react": "catalog:",
+    "next-themes": "^0.4.6",
+    "react": "catalog:",
+    "react-day-picker": "^9.11.1",
+    "react-dom": "catalog:",
+    "react-hook-form": "^7.55.0",
+    "react-icons": "^5.4.0",
+    "react-resizable-panels": "^2.1.7",
+    "recharts": "^2.15.2",
+    "sonner": "^2.0.7",
+    "tailwind-merge": "catalog:",
+    "tailwindcss": "catalog:",
+    "tw-animate-css": "^1.4.0",
+    "vaul": "^1.1.2",
+    "vite": "catalog:",
+    "wouter": "^3.3.5",
+    "zod": "catalog:"
+  }
+}
+
+
+============================================================
+FILE: artifacts/api-server/package.json
+============================================================
+{
+  "name": "@workspace/api-server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "export NODE_ENV=development && pnpm run build && pnpm run start",
+    "build": "node ./build.mjs",
+    "start": "node --enable-source-maps ./dist/index.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@workspace/api-zod": "workspace:*",
+    "@workspace/db": "workspace:*",
+    "@workspace/integrations-openai-ai-server": "workspace:*",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2",
+    "drizzle-orm": "catalog:",
+    "express": "^5",
+    "pino": "^9",
+    "pino-http": "^10"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/node": "catalog:",
+    "esbuild": "^0.27.3",
+    "esbuild-plugin-pino": "^2.3.3",
+    "pino-pretty": "^13",
+    "thread-stream": "3.1.0"
+  }
+}
+
+
